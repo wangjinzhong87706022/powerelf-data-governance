@@ -1,6 +1,6 @@
 ---
 name: powerelf-data-governance
-description: "水利工程数据质量治理：缺失/MAD异常检测、智能插值、离线监测、卡滞/相关性/极端事件检测、质量评分、数据回写、报告生成。"
+description: "水利工程数据质量治理：缺失/MAD异常检测、智能插值、离线监测、卡滞/相关性/极端事件检测、质量评分、数据回写、日报/异常分析报告/评分报告生成。"
 version: 2.0.0
 author: Powerelf Team
 license: MIT
@@ -33,6 +33,7 @@ metadata:
 | 判断设备是否离线及离线时长分级 | 三态+分级 |
 | 分析缺失模式（周期性 vs 随机） | 模式识别 |
 | 生成 YYYY-MM-DD 数据质量日报 | **直接执行**,无需额外分析:<br>`bash: cd impl && python3 generate_report.py --date YYYY-MM-DD`<br>默认输出 markdown；可选 `--format json\|html\|pdf` |
+| 生成 YYYY-MM 数据异常分析报告 / 异常分析 | **直接执行**,无需额外分析:<br>`bash: cd impl && python3 generate_report.py --date YYYY-MM --type anomaly`<br>支持月度或单日,自动查询异常记录 |
 | 数据纠正回写（修复异常/填补缺失） | 回写闭环 |
 
 ## When NOT to Use

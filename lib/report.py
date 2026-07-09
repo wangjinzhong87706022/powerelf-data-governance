@@ -499,6 +499,58 @@ def generate_anomaly_report(date_str, anomalies, suggestions=None):
     return _render_template(ANOMALY_REPORT_TEMPLATE, data)
 
 
+def generate_anomaly_report_from_db(date_str, conn=None, suggestions=None):
+    """从数据库自动查询异常数据并生成异常分析报告
+
+    Args:
+        date_str: 日期范围 (YYYY-MM-DD 或 YYYY-MM)
+        conn: 数据库连接（可选）
+        suggestions: 自定义建议列表（可选）
+
+    Returns:
+        str: Markdown 格式异常分析报告
+    """
+    from db import get_connection
+    own_conn = False
+    if conn is None:
+        conn = get_connection()
+        own_conn = True
+
+    try:
+        cur = conn.cursor()
+
+        # 支持月度或单日查询
+        if len(date_str) == 7:  # YYYY-MM
+            where = 'DATE_FORMAT(data_anomaly_datetime, %s) = %s'
+            params = ('%Y-%m', date_str)
+        else:  # YYYY-MM-DD
+            where = 'DATE(data_anomaly_datetime) = %s'
+            params = (date_str,)
+
+        cur.execute(
+            f'SELECT equipment_code, table_name, data_anomaly_datetime, whether_fix, fix_data_content '
+            f'FROM eq_data_anomaly_record WHERE {where}',
+            params
+        )
+        anomalies = [dict(r) for r in cur.fetchall()]
+
+        if suggestions is None:
+            suggestions = []
+            unfixed = sum(1 for a in anomalies if a.get('whether_fix') == 0)
+            if unfixed > 0:
+                suggestions.append(f"- 有 {unfixed} 条异常未修复，建议优先处理")
+            if not anomalies:
+                suggestions.append("- 该时间段内无异常记录，数据质量良好")
+            else:
+                suggestions.append("- 建议对异常设备进行现场核查")
+
+        return generate_anomaly_report(date_str, anomalies, suggestions)
+
+    finally:
+        if own_conn:
+            conn.close()
+
+
 def generate_score_report(date_str, scores, suggestions=None):
     """生成设备评分报告"""
     if not scores:

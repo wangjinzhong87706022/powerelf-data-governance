@@ -39,13 +39,17 @@ def main():
         from datetime import datetime, timedelta
         args.date = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
 
-    from report import generate_daily_report_from_db
+    from report import generate_daily_report_from_db, generate_anomaly_report_from_db
 
     if args.type == 'daily':
         md = generate_daily_report_from_db(args.date)
+    elif args.type == 'anomaly':
+        md = generate_anomaly_report_from_db(args.date)
     else:
         print(f"错误: 暂不支持 {args.type} 类型的自动生成", file=sys.stderr)
         sys.exit(1)
+
+    title_map = {'daily': '数据质量日报', 'anomaly': '数据异常分析报告', 'score': '设备质量评分报告'}
 
     if args.format == 'markdown':
         output = md
@@ -57,7 +61,7 @@ def main():
         output = to_html(md)
     elif args.format == 'pdf':
         from report import to_pdf
-        output = to_pdf(md, title=f'数据质量日报-{args.date}',
+        output = to_pdf(md, title=f'{title_map.get(args.type, "数据质量报告")}-{args.date}',
                         output_path=args.output)
         if args.output:
             print(f"PDF 已保存到: {args.output}")
