@@ -256,6 +256,7 @@ def generate_daily_report(date_str, overview, collection_data, anomalies, offlin
         'anomaly_count': overview.get('anomaly_count', 0),
         'collection_rate': coll_rate_str,
         'collection_rate_detail': collection_rate_detail,
+        # collection_data_number 按"时间槽覆盖"统计,非总行数;见 actual_schema.md
         'total_score': f"{total_score:.1f}",
         'grade': grade,
         'collection_table': collection_table,
@@ -319,45 +320,59 @@ def generate_daily_report_from_db(date_str, conn=None, suggestions=None):
             'rei_pump_r': 60,
         }
 
+        # ── 批量查询优化:32次串行→4次 ──────────────────────────────
+        # ① 所有表的测站数 一次UNION ALL查
+        union_parts = '\n    UNION ALL '.join(
+            f"SELECT '{tbl}' AS tbl, COUNT(DISTINCT st_id) AS cnt FROM {tbl}"
+            for tbl in monitor_tables
+        )
+        cur.execute(f"""
+            {union_parts}
+        """)
+        station_counts = {r['tbl']: r['cnt'] for r in cur.fetchall()}
+
+        # ② ③ ④ 三张统计表 用 IN 子句一次查所有表
+        tbl_list = list(monitor_tables.keys())
+        in_clause = ', '.join(['%s'] * len(tbl_list))
+
+        cur.execute(
+            f"SELECT table_name, collection_data_number"
+            f"  FROM stats_data_collection_daily"
+            f"  WHERE tm = %s AND table_name IN ({in_clause})",
+            [date_str] + tbl_list
+        )
+        collection_map = {r['table_name']: r['collection_data_number'] for r in cur.fetchall()}
+
+        cur.execute(
+            f"SELECT table_name, missing_data_number"
+            f"  FROM stats_data_missing_daily"
+            f"  WHERE tm = %s AND table_name IN ({in_clause})",
+            [date_str] + tbl_list
+        )
+        missing_map = {r['table_name']: r['missing_data_number'] for r in cur.fetchall()}
+
+        cur.execute(
+            f"SELECT table_name, anomaly_data_number"
+            f"  FROM stats_data_anomaly_daily"
+            f"  WHERE tm = %s AND table_name IN ({in_clause})",
+            [date_str] + tbl_list
+        )
+        anomaly_map = {r['table_name']: r['anomaly_data_number'] for r in cur.fetchall()}
+
+        # ── 内存中组装结果 ──────────────────────────────────────
         coll_details = []
         collection_data = []
         total_actual = 0
         total_expected = 0
 
         for tbl, freq in monitor_tables.items():
-            # 测站数
-            cur.execute(f'SELECT COUNT(DISTINCT st_id) AS cnt FROM {tbl}')
-            stations = cur.fetchone()['cnt']
+            stations = station_counts.get(tbl, 0)
             if stations == 0:
                 continue
-
-            # 每日期望 = 测站数 × (24h × 60min / 采集频率min)
             expected = stations * (24 * 60 // freq)
-
-            # 实际采集
-            cur.execute(
-                'SELECT collection_data_number FROM stats_data_collection_daily '
-                'WHERE tm = %s AND table_name = %s',
-                (date_str, tbl)
-            )
-            r = cur.fetchone()
-            actual = r['collection_data_number'] if r else 0
-
-            # 缺失/异常
-            cur.execute(
-                'SELECT missing_data_number FROM stats_data_missing_daily '
-                'WHERE tm = %s AND table_name = %s', (date_str, tbl)
-            )
-            r = cur.fetchone()
-            missing = r['missing_data_number'] if r else 0
-
-            cur.execute(
-                'SELECT anomaly_data_number FROM stats_data_anomaly_daily '
-                'WHERE tm = %s AND table_name = %s', (date_str, tbl)
-            )
-            r = cur.fetchone()
-            anomaly = r['anomaly_data_number'] if r else 0
-
+            actual = collection_map.get(tbl, 0)
+            missing = missing_map.get(tbl, 0)
+            anomaly = anomaly_map.get(tbl, 0)
             rate = round(actual / expected * 100, 1) if expected > 0 else 0
             coll_details.append({
                 'table': tbl, 'expected': expected,

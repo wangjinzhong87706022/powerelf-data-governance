@@ -32,7 +32,7 @@ metadata:
 | 评估设备数据质量评分（四维度评分） | 35+10+40+15 |
 | 判断设备是否离线及离线时长分级 | 三态+分级 |
 | 分析缺失模式（周期性 vs 随机） | 模式识别 |
-| 生成数据质量日报/异常报告/评分报告 | MD/JSON/HTML/PDF |
+| 生成 YYYY-MM-DD 数据质量日报 | **直接执行**,无需额外分析:<br>`bash: cd impl && python3 generate_report.py --date YYYY-MM-DD`<br>默认输出 markdown；可选 `--format json\|html\|pdf` |
 | 数据纠正回写（修复异常/填补缺失） | 回写闭环 |
 
 ## When NOT to Use
@@ -71,6 +71,19 @@ conn = get_connection()
 # SQLAlchemy URL（用于 impl 工具）
 url = get_sqlalchemy_url()
 ```
+
+## 数据库查询注意事项
+
+⚠️ **Agent 在写 SQL 查询数据库前,必须先读 `references/actual_schema.md`**。
+
+| 常见错误假设 | 实际正确值 |
+|------------|----------|
+| 时间列是 `data_time` / `tm` | 实际是 **`create_time`** |
+| 设备关联列是 `station_id` | 实际是 **`eq_id`**(bigint) 或 **`stcd`**(varchar) |
+| 表名 `sl_rsvr_rt_r` | 实际是 **`st_rsvr_r`** |
+| 环境变量前缀 `POWERELF_DB_*` | 也支持 **`SRM_DB_*`** 回退 |
+| pymsql 用法 `conn.execute(sql)` | 正确: **`conn.cursor().execute(sql)`**（模板见 `references/pymysql-query-template.md`） |
+| 采集率 `collection_data_number` 是总行数 | 实际是**时间槽覆盖数**,非总行数 |
 
 ## 工具命令
 
