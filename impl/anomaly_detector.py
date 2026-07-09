@@ -4,12 +4,12 @@ MAD 异常检测算子（基于 rules/anomaly-detection.md）
 直接调用，Agent 不需要自己写 SQL 或理解算法细节。
 
 用法:
-  python3 anomaly_detector.py --db "mysql+pymysql://root:xxx@localhost:3306/powerelf_srm_yml" \
+  python3 anomaly_detector.py --db "$DB_URL" \
     --table st_pressure_r --field water_pressure --threshold 4.0
 
-  python3 anomaly_detector.py --db "..." --table st_rsvr_r --field rz --threshold 3.0 --st-id 128
+  python3 anomaly_detector.py --db "$DB_URL" --table st_rsvr_r --field rz --threshold 3.0 --st-id 128
 
-  python3 anomaly_detector.py --db "..." --table st_pptn_r --field p --threshold 5.0 --days 7
+  python3 anomaly_detector.py --db "$DB_URL" --table st_pptn_r --field p --threshold 5.0 --days 7
 
 输出: JSON 格式的检测结果，包含 median, MAD, z_score, 异常点列表, 判定依据。
 """
@@ -55,9 +55,30 @@ CHANGE_RATE_THRESHOLDS = {
     "otq": 0.10,
 }
 
+ALLOWED_TABLES = frozenset({
+    "st_rsvr_r", "st_river_r", "st_pptn_r", "st_pressure_r",
+    "st_percolation_r", "st_deformation_r", "st_gnss_r",
+    "st_seepage_r", "st_rain_r", "st_wind_r", "st_temp_r",
+    "st_strlevel_r", "st_strain_r", "st_tilt_r",
+    "st_environment_r",
+})
+ALLOWED_FIELDS = frozenset({
+    "rz", "z", "p", "water_pressure", "ext_pressure",
+    "percolation", "wgs84_delta_h", "inq", "otq",
+    "temperature", "humidity", "wind_speed", "wind_direction",
+    "strain", "tilt_x", "tilt_y", "displacement",
+})
+ALLOWED_TIME_FIELDS = frozenset({"tm", "time", "timestamp", "collect_time"})
+
 
 def load_data(engine, table, field, st_id=None, days=30, time_field="tm"):
     """从数据库加载传感器数据"""
+    if table not in ALLOWED_TABLES:
+        raise ValueError(f"非法表名: {table} (不在允许列表中)")
+    if field not in ALLOWED_FIELDS:
+        raise ValueError(f"非法字段名: {field} (不在允许列表中)")
+    if time_field not in ALLOWED_TIME_FIELDS:
+        raise ValueError(f"非法时间字段: {time_field}")
     where_parts = [f"{time_field} >= NOW()-INTERVAL :days DAY"]
     params = {"days": days}
     if st_id:
@@ -168,7 +189,8 @@ def run_detection(engine, table, field, threshold=None, st_id=None, days=30):
             "message": f"表 {table} 无数据（st_id={st_id}, days={days}）",
         }
 
-    values = pd.to_numeric(df[field], errors='coerce').dropna().values
+    clean_series = pd.to_numeric(df[field], errors='coerce').dropna()
+    values = clean_series.values
     if len(values) < 10:
         return {
             "status": "INSUFFICIENT_DATA",
@@ -186,17 +208,18 @@ def run_detection(engine, table, field, threshold=None, st_id=None, days=30):
     judgment = comprehensive_judge(mad_result, change_rate_result, threshold)
 
     # 构建异常点详情
+    tm_cols = [c for c in df.columns if c != field]
+    tm_col = tm_cols[0] if tm_cols else None
     anomaly_details = []
     for idx in mad_result["anomaly_indices"]:
+        original_idx = clean_series.index[idx]
         detail = {
-            "index": idx,
+            "index": int(original_idx),
             "value": round(float(values[idx]), 4),
             "z_score": mad_result["z_scores"][idx],
         }
-        if idx < len(df):
-            tm_col = [c for c in df.columns if c != field]
-            if tm_col:
-                detail["time"] = str(df.iloc[idx][tm_col[0]])
+        if tm_col and original_idx in df.index:
+            detail["time"] = str(df.loc[original_idx, tm_col])
         anomaly_details.append(detail)
 
     # 解释集

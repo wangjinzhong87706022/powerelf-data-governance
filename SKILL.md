@@ -1,19 +1,50 @@
 ---
 name: powerelf-data-governance
-description: "水利工程数据治理：缺失检测、MAD异常检测、智能插值、设备离线监测、质量评分、卡滞/相关性/极端事件检测、数据回写、报告生成。"
+description: "水利工程数据质量治理：缺失/MAD异常检测、智能插值、离线监测、卡滞/相关性/极端事件检测、质量评分、数据回写、报告生成。"
 version: 2.0.0
 author: Powerelf Team
 license: MIT
 platforms: [linux, windows, macos]
+prerequisites:
+  env_vars: [POWERELF_DB_HOST, POWERELF_DB_PORT, POWERELF_DB_NAME, POWERELF_DB_USER, POWERELF_DB_PASSWORD]
 metadata:
   hermes:
     tags: [water-conservancy, data-governance, quality, anomaly, interpolation, scoring, offline, stagnation, correlation, writeback]
-    related_skills: [powerelf-early-warning, powerelf-monitor]
+    related_skills: [powerelf-early-warning, powerelf-monitor, powerelf-chatbi, powerelf-inspection]
 ---
 
 # 数据治理 Skill
 
 水利工程数据质量治理引擎。规则内嵌，Agent 可独立执行质量判断。
+
+**区分**：本 skill 分析"数据本身有没有异常/缺失/质量问题"，不是查询"数据内容是什么"。
+
+## When to Use
+
+| 场景 | 说明 |
+|------|------|
+| 检测监测数据是否有异常值（MAD异常检测） | 自适应窗口MAD |
+| 水库水位/河道水位/渗压/雨量数据异常检测 | 分指标阈值 |
+| 用MAD算法分析数据异常 | 变化率+综合判定 |
+| 数据有没有问题/数据质量怎么样 | 概览型分析 |
+| 判断异常值是否需要修复以及修复策略 | 置信度评估 |
+| 选择插值策略填补缺失数据 | 四策略自适应 |
+| 评估设备数据质量评分（四维度评分） | 35+10+40+15 |
+| 判断设备是否离线及离线时长分级 | 三态+分级 |
+| 分析缺失模式（周期性 vs 随机） | 模式识别 |
+| 生成数据质量日报/异常报告/评分报告 | MD/JSON/HTML/PDF |
+| 数据纠正回写（修复异常/填补缺失） | 回写闭环 |
+
+## When NOT to Use
+
+| 场景 | 应使用 |
+|------|--------|
+| 查询水库当前水位是多少 | `powerelf-chatbi` / `water-situation` |
+| 查询河道水位趋势曲线 | `water-situation` |
+| 查询是否超过警戒水位 | `powerelf-early-warning` |
+| 查询雨量站实时降雨量 | `powerelf-chatbi` / `water-situation` |
+| 闸门/泵站运行状态查询 | `powerelf-monitor` / `gate-pump-operation` |
+| 纯数据查询不涉及分析 | `powerelf-chatbi` |
 
 ## 数据库连接
 
@@ -29,8 +60,9 @@ metadata:
 ```
 
 ```python
-# 获取连接
-import sys; sys.path.insert(0, 'lib')
+# 获取连接 — 无论 CWD 在哪里都能正确找到 lib 目录
+import sys, os
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'lib'))
 from db import get_connection, get_sqlalchemy_url
 
 # pymysql 连接（用于 lib 模块）
@@ -75,6 +107,15 @@ python3 impl/quality_scorer.py \
   --offline-date-ratio 0.10 --anomaly-date-ratio 0.05 \
   --offline-count 3 --anomaly-count 2 \
   --actual-records 22 --expected-records 24
+```
+
+### 日报生成（用 terminal 执行，不要用 execute_code）
+```bash
+# 一键生成数据质量日报（日期替换为目标日期）
+python3 impl/generate_report.py --date 2026-05-15
+
+# 输出到文件
+python3 impl/generate_report.py --date 2026-05-15 --format pdf --output /tmp/report.pdf
 ```
 
 ## 模块架构
@@ -141,76 +182,36 @@ evolution/                # 自调优系统
 
 ### 1. MAD 异常检测
 
-自适应窗口 MAD（Median Absolute Deviation）异常检测，结合变化率检测进行综合判定。
+自适应窗口 MAD + 变化率检测 + 综合判定。分指标阈值见下，算法详见 `rules/anomaly-detection.md`、`algorithms/mad-algorithm.md`
 
-**自适应窗口：**
-```
-windowSize = min(max(数据量 * 0.15, 10), 50)
-```
-
-**分指标阈值：**
-
-| 指标 | 阈值 |
-|------|------|
-| 水位(rz/z) | 3.0 |
-| 雨量(p) | 5.0 |
-| 渗压(water_pressure/ext_pressure) | 4.0 |
-| 渗流(percolation) | 4.0 |
-| GNSS位移(wgs84_delta_h) | 3.5 |
-| 流量(inq/otq) | 4.0 |
-| 通用默认 | 4.0 |
-
-**变化率检测 + 综合判定** → 详见 `rules/anomaly-detection.md`
+| 指标 | 阈值 | 理由 |
+|------|------|------|
+| 水位(rz/z) | 3.0 | 日变化平缓，异常容易识别 |
+| 雨量(p) | 5.0 | 波动大，需要更高容忍度 |
+| 渗压(water_pressure/ext_pressure) | 4.0 | 中等波动 |
+| 渗流(percolation)/流量(inq/otq) | 4.0 | 中等波动 |
+| GNSS位移(wgs84_delta_h) | 3.5 | 缓慢变化，突变即异常 |
+| 通用默认 | 4.0 | 兜底值 |
 
 ### 2. 智能插值
 
-四策略自适应选择：线性 / 二次 / 样条(三次自然) / 滑动平均，含置信度评估。
-
-**策略选择决策树：**
-```
-nullCount < 3              -> 线性插值
-R² > 0.9 且 |a| < 0.05    -> 线性插值
-R² > 0.7 且 |a| < 0.2     -> 二次插值
-周期性明显                  -> 样条插值
-其他                        -> 滑动平均
-```
+四策略自适应选择 + 置信度评估。详见 `rules/interpolation.md`、`algorithms/interpolation-strategies.md`
 
 ### 3. 质量评分
 
-四维度加权评分（总分100），含时间衰减与趋势分析。
+四维度加权评分（35%+10%+40%+15%），含时间衰减与趋势分析。详见 `rules/quality-scoring.md`、`algorithms/scoring-formulas.md`
 
-| 维度 | 权重 | 说明 |
-|------|------|------|
-| 数据质量 | 35% | 基于缺失率 + 异常率 |
-| 运行稳定性 | 10% | 基于离线天数比 + 异常天数比 |
-| 故障频率 | 40% | 基于离线次数 + 异常次数 |
-| 数据完整性 | 15% | 基于实际/期望记录数 |
+### 4. 缺失检测 / 5. 离线检测
 
-时间衰减: `weight = exp(-0.05 * daysAgo)`，趋势: 变化>5分标记改善/恶化
+详见 `rules/missing-detection.md`、`rules/offline-detection.md`
 
-### 4. 缺失检测
+### 6. 卡滞检测 / 7. 极端事件区分 / 8. 相关性异常
 
-基于采集频率的期望周期数比较法，连续缺失递增告警（INFO/WARNING/ERROR/CRITICAL），周期性/随机缺失模式识别。
-
-### 5. 离线检测
-
-三态判定（ONLINE/OFFLINE/ERROR），渐进式告警缓冲，离线时长分级，MTTR计算。
-
-### 6. 卡滞检测
-
-传感器连续输出相同值（MAD无法检测），含近似卡滞检测，分级警告。
-
-### 7. 极端事件区分
-
-区分汛期高水位等合法极端事件与数据异常。考虑汛期月份、降雨支撑、历史分位数、凌晨维护窗口等因素。
-
-### 8. 相关性异常
-
-跨指标物理矛盾检测：渗压-渗流矛盾、水位-渗流矛盾、降雨-水位矛盾、泵站功率-流量矛盾、闸门开度-流量矛盾。
+详见 `lib/stagnation.py`、`lib/extreme_event.py`、`lib/correlation.py`
 
 ### 9. 设备上下文关联
 
-异常检测 + 设备知识库（厂商/型号/维保周期）+ 历史缺陷 + 维护记录 + 知识库文档 → 智能运维建议（P0-P3优先级）。
+异常 + 知识库 + 运维建议。详见 `lib/device_context.py`
 
 ### 10. 数据回写（数据闭环）
 
@@ -219,17 +220,27 @@ R² > 0.7 且 |a| < 0.2     -> 二次插值
 | 修复异常 | `writeback.fix_anomaly(conn, id, fix_data)` |
 | 填补缺失 | `writeback.fill_missing(conn, id, filled_data)` |
 | 更新设备状态 | `writeback.update_device_status(conn, device_id, status)` |
-| 创建/更新离线记录 | `writeback.create/update_offline_record(...)` |
-| 创建异常/缺失记录 | `writeback.create_anomaly/missing_record(...)` |
+| 创建/更新离线/异常记录 | `writeback.create/update_offline/anomaly_record(...)` |
 | 批量操作 | `writeback.batch_fix/fill_...(...)` |
 
 ### 11. 报告生成
 
-| 报告类型 | 函数 | 输出格式 |
-|---------|------|---------|
-| 数据质量日报 | `report.generate_daily_report()` | Markdown / JSON / HTML / PDF |
-| 异常分析报告 | `report.generate_anomaly_report()` | Markdown / JSON / HTML / PDF |
-| 设备评分报告 | `report.generate_score_report()` | Markdown / JSON / HTML / PDF |
+| 报告类型 | 调用方式 | 输出格式 |
+|---------|---------|---------|
+| 数据质量日报 | `report.generate_daily_report_from_db(date)` | Markdown / JSON / HTML / PDF |
+| 异常分析报告 / 评分报告 | `report.generate_anomaly/score_report()` | Markdown / JSON / HTML / PDF |
+
+**一键生成（推荐）**:
+```python
+from lib.report import generate_daily_report_from_db
+md = generate_daily_report_from_db('2026-05-15')  # ← 替换为目标日期
+print(md)
+```
+
+**CLI 工具**:
+```bash
+python3 impl/generate_report.py --date 2026-05-15
+```
 
 ## 按需加载指令
 
@@ -245,7 +256,7 @@ R² > 0.7 且 |a| < 0.2     -> 二次插值
 "相关性矛盾"             → API: correlation.detect_correlation_anomaly()
 "设备上下文"/"运维建议"   → API: device_context.analyze_with_context()
 "知识库"/"知识检索"      → API: knowledge.search_knowledge()
-"报告"/"日报"/"PDF"      → API: report.generate_daily_report()
+"报告"/"日报"/"PDF"      → API: report.generate_daily_report_from_db(date)  # 一键生成
 "孤立森林"/"DBSCAN"/"多变量" → algorithms/multivariate-anomaly.md
 "空间插值"/"Kriging"     → algorithms/spatial-interpolation.md
 ```

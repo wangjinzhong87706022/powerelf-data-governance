@@ -4,11 +4,11 @@ import pymysql
 from typing import Optional
 
 
-DB_HOST = os.getenv("POWERELF_DB_HOST", "localhost")
-DB_PORT = int(os.getenv("POWERELF_DB_PORT", "3306"))
-DB_NAME = os.getenv("POWERELF_DB_NAME", "powerelf_srm_yml")
-DB_USER = os.getenv("POWERELF_DB_USER", "root")
-DB_PASSWORD = os.getenv("POWERELF_DB_PASSWORD", "")
+DB_HOST = os.getenv("POWERELF_DB_HOST") or os.getenv("SRM_DB_HOST", "localhost")
+DB_PORT = int(os.getenv("POWERELF_DB_PORT") or os.getenv("SRM_DB_PORT", "3306"))
+DB_NAME = os.getenv("POWERELF_DB_NAME") or os.getenv("SRM_DB_NAME", "powerelf_srm_yml")
+DB_USER = os.getenv("POWERELF_DB_USER") or os.getenv("SRM_DB_USER", "root")
+DB_PASSWORD = os.getenv("POWERELF_DB_PASSWORD") or os.getenv("SRM_DB_PASSWORD", "")
 
 if not DB_PASSWORD:
     warnings.warn(

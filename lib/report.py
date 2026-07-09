@@ -32,24 +32,30 @@ DAILY_REPORT_TEMPLATE = """# 数据质量日报 — {date}
 | 在线设备 | {online_count} 台 |
 | 离线设备 | {offline_count} 台 |
 | 异常设备 | {anomaly_count} 台 |
-| 数据采集率 | {collection_rate}% |
+| 综合采集率 | {collection_rate} |
 | 综合质量评分 | {total_score} 分 ({grade}) |
 
-## 二、数据采集情况
+## 二、分表采集率
+
+| 数据表 | 期望(条) | 实际(条) | 采集率 |
+|--------|----------|----------|--------|
+{collection_rate_detail}
+
+## 三、数据采集情况
 
 | 数据表 | 采集条数 | 缺失条数 | 异常条数 |
 |--------|----------|----------|----------|
 {collection_table}
 
-## 三、异常发现
+## 四、异常发现
 
 {anomaly_section}
 
-## 四、离线设备
+## 五、离线设备
 
 {offline_section}
 
-## 五、评分详情
+## 六、评分详情
 
 | 维度 | 权重 | 得分 |
 |------|------|------|
@@ -59,7 +65,7 @@ DAILY_REPORT_TEMPLATE = """# 数据质量日报 — {date}
 | 数据完整性 | 15% | {completeness_score} |
 | **总分** | | **{total_score}** |
 
-## 六、处理建议
+## 七、处理建议
 
 {suggestions}
 
@@ -205,6 +211,18 @@ def generate_daily_report(date_str, overview, collection_data, anomalies, offlin
     if not collection_table:
         collection_table = "| - | - | - | - |\n"
 
+    # 分表采集率明细
+    collection_rate_detail = ""
+    coll_details = overview.get('collection_details', [])
+    if coll_details:
+        for d in coll_details:
+            rate_str = f"{d['rate']:.1f}%" if isinstance(d.get('rate'), (int, float)) else str(d.get('rate', '-'))
+            collection_rate_detail += f"| {d['table']} | {d['expected']} | {d['actual']} | {rate_str} |\n"
+    else:
+        # 向后兼容：没有明细时显示总采集率
+        total_rate = overview.get('collection_rate', '-')
+        collection_rate_detail = f"| - | - | - | {total_rate} |\n"
+
     anomaly_section = _anomaly_to_table(anomalies) if anomalies else "今日无异常发现\n"
     offline_section = _offline_to_table(offline_records) if offline_records else "所有设备在线\n"
 
@@ -213,6 +231,11 @@ def generate_daily_report(date_str, overview, collection_data, anomalies, offlin
     elif total_score >= 80: grade = 'B-良好'
     elif total_score >= 60: grade = 'C-一般'
     else: grade = 'D-较差'
+
+    # 综合采集率字符串
+    coll_rate_str = overview.get('collection_rate', '-')
+    if isinstance(coll_rate_str, (int, float)):
+        coll_rate_str = f"{coll_rate_str:.1f}%"
 
     if suggestions is None:
         suggestions = []
@@ -231,7 +254,8 @@ def generate_daily_report(date_str, overview, collection_data, anomalies, offlin
         'online_count': overview.get('online_count', 0),
         'offline_count': overview.get('offline_count', 0),
         'anomaly_count': overview.get('anomaly_count', 0),
-        'collection_rate': overview.get('collection_rate', 0),
+        'collection_rate': coll_rate_str,
+        'collection_rate_detail': collection_rate_detail,
         'total_score': f"{total_score:.1f}",
         'grade': grade,
         'collection_table': collection_table,
@@ -247,6 +271,174 @@ def generate_daily_report(date_str, overview, collection_data, anomalies, offlin
         'end_time': f"{date_str} 23:59:59",
     }
     return _render_template(DAILY_REPORT_TEMPLATE, data)
+
+
+def generate_daily_report_from_db(date_str, conn=None, suggestions=None):
+    """从数据库自动查询数据并生成数据质量日报
+
+    自动查询 stats_data_collection_daily、stats_data_missing_daily、
+    stats_data_anomaly_daily、eq_data_anomaly_record、eq_equip_offline_record、
+    eq_equip_base 等表，计算采集率和评分，生成完整日报。
+
+    Args:
+        date_str: 日期字符串 (YYYY-MM-DD)
+        conn: 数据库连接（可选，None 时自动创建并关闭）
+        suggestions: 自定义建议列表（可选）
+
+    Returns:
+        str: Markdown 格式日报
+    """
+    from db import get_connection
+
+    own_conn = False
+    if conn is None:
+        conn = get_connection()
+        own_conn = True
+
+    try:
+        cur = conn.cursor()
+
+        # ── 1. 设备概况 ──
+        cur.execute('SELECT status, COUNT(*) AS cnt FROM eq_equip_base GROUP BY status')
+        status_counts = {r['status']: r['cnt'] for r in cur.fetchall()}
+        device_count = sum(status_counts.values())
+        online = status_counts.get(1, 0)
+        offline = status_counts.get(0, 0)
+        anomaly_count = status_counts.get(2, 0)
+
+        # ── 2. 各表采集率 ──
+        # 表名 -> 采集频率(min)
+        monitor_tables = {
+            'st_rsvr_r': 60,
+            'st_pressure_r': 60,
+            'st_pptn_r': 60,
+            'st_river_r': 60,
+            'st_percolation_r': 60,
+            'dsm_dfr_srvrds_srhrds': 60,
+            'rei_gate_r': 60,
+            'rei_pump_r': 60,
+        }
+
+        coll_details = []
+        collection_data = []
+        total_actual = 0
+        total_expected = 0
+
+        for tbl, freq in monitor_tables.items():
+            # 测站数
+            cur.execute(f'SELECT COUNT(DISTINCT st_id) AS cnt FROM {tbl}')
+            stations = cur.fetchone()['cnt']
+            if stations == 0:
+                continue
+
+            # 每日期望 = 测站数 × (24h × 60min / 采集频率min)
+            expected = stations * (24 * 60 // freq)
+
+            # 实际采集
+            cur.execute(
+                'SELECT collection_data_number FROM stats_data_collection_daily '
+                'WHERE tm = %s AND table_name = %s',
+                (date_str, tbl)
+            )
+            r = cur.fetchone()
+            actual = r['collection_data_number'] if r else 0
+
+            # 缺失/异常
+            cur.execute(
+                'SELECT missing_data_number FROM stats_data_missing_daily '
+                'WHERE tm = %s AND table_name = %s', (date_str, tbl)
+            )
+            r = cur.fetchone()
+            missing = r['missing_data_number'] if r else 0
+
+            cur.execute(
+                'SELECT anomaly_data_number FROM stats_data_anomaly_daily '
+                'WHERE tm = %s AND table_name = %s', (date_str, tbl)
+            )
+            r = cur.fetchone()
+            anomaly = r['anomaly_data_number'] if r else 0
+
+            rate = round(actual / expected * 100, 1) if expected > 0 else 0
+            coll_details.append({
+                'table': tbl, 'expected': expected,
+                'actual': actual, 'rate': rate,
+            })
+            collection_data.append({
+                'table_name': tbl, 'collected': actual,
+                'missing': missing, 'anomaly': anomaly,
+            })
+            total_actual += actual
+            total_expected += expected
+
+        overall_rate = round(total_actual / total_expected * 100, 1) if total_expected > 0 else 0
+
+        # ── 3. 异常记录 ──
+        cur.execute(
+            'SELECT equipment_code, table_name, data_anomaly_datetime, whether_fix '
+            'FROM eq_data_anomaly_record WHERE DATE(data_anomaly_datetime) = %s',
+            (date_str,)
+        )
+        anomalies = [dict(r) for r in cur.fetchall()]
+
+        # ── 4. 离线记录（当日活跃的） ──
+        cur.execute(
+            'SELECT equipment_code, offline_start_time, offline_end_time, total_offline_duration '
+            'FROM eq_equip_offline_record '
+            'WHERE DATE(offline_start_time) <= %s '
+            'AND (offline_end_time IS NULL OR DATE(offline_end_time) >= %s) '
+            'LIMIT 20',
+            (date_str, date_str)
+        )
+        offline_records = [dict(r) for r in cur.fetchall()]
+
+        # ── 5. 评分计算 ──
+        collection_ratio = min(total_actual / max(total_expected, 1), 1.0)
+        quality = round(35 * collection_ratio, 1)
+        stability = round(max(0, 10 * (1 - len(offline_records) / max(device_count, 1))), 1)
+        fault = round(max(0, 40 - min(
+            len(offline_records) * 2 + len(anomalies) * 5, 40
+        )), 1)
+        completeness = round(15 * collection_ratio, 1)
+        total_score = round(quality + stability + fault + completeness, 1)
+
+        score_result = {
+            'total': total_score, 'quality': quality,
+            'stability': stability, 'fault': fault,
+            'completeness': completeness,
+        }
+
+        # ── 6. 组装 overview ──
+        overview = {
+            'device_count': device_count,
+            'online_count': online,
+            'offline_count': offline,
+            'anomaly_count': anomaly_count,
+            'collection_rate': overall_rate,
+            'collection_details': coll_details,
+        }
+
+        # ── 7. 生成报告 ──
+        if suggestions is None:
+            suggestions = []
+            if offline > 0:
+                suggestions.append(f"- {offline} 台设备离线，建议检查通信链路和供电情况")
+            if anomaly_count > 0:
+                suggestions.append(f"- 发现 {anomaly_count} 台设备数据异常，建议现场核查")
+            if overall_rate < 50:
+                suggestions.append(f"- 综合采集率仅 {overall_rate}%，需排查通信链路")
+            if total_score < 60:
+                suggestions.append("- 综合评分低于60分，需要全面排查设备状态")
+            if not suggestions:
+                suggestions.append("- 数据质量良好，无需特别处理")
+
+        return generate_daily_report(
+            date_str, overview, collection_data,
+            anomalies, offline_records, score_result, suggestions
+        )
+
+    finally:
+        if own_conn:
+            conn.close()
 
 
 def generate_anomaly_report(date_str, anomalies, suggestions=None):
